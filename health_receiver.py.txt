@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""
+File	: health_receiver.py
+Project : FYDP Group 15 — Circadian Adaptive Lighting System
+Semester: FYDP-C (Spring 2026)
+Purpose : TCP socket server. Receives JSON health data from
+      	the ESP32 wearable hub on port 8766 and stores
+      	readings to a local SQLite database.
+Run 	: python3 ~/Downloads/health_receiver.py
+"""
+ 
+import socket
+import json
+import sqlite3
+import datetime
+import threading
+ 
+HOST = "0.0.0.0"
+PORT = 8766
+DB   = "/home/fydp-c-15/Downloads/health_data.db"
+ 
+ 
+def init_db():
+    """Create the readings table if it does not exist."""
+	conn = sqlite3.connect(DB)
+    conn.execute("""
+    	CREATE TABLE IF NOT EXISTS readings (
+        	id    	INTEGER PRIMARY KEY AUTOINCREMENT,
+        	timestamp TEXT,
+        	esp_ts	INTEGER,
+        	hr    	REAL,
+        	spo2  	REAL,
+        	temp  	REAL,
+        	sleeping  INTEGER,
+        	sleep_s   INTEGER,
+        	finger	INTEGER
+    	)
+	""")
+	conn.commit()
+	conn.close()
+ 
+ 
+def handle_client(conn, addr):
+    """Handle a single ESP32 TCP connection."""
+	try:
+    	data = b""
+    	while True:
+        	chunk = conn.recv(512)
+        	if not chunk:
+            	break
+        	data += chunk
+ 
+    	pkt = json.loads(data.decode("utf-8").strip())
+    	now = datetime.datetime.now().isoformat()
+ 
+    	hr   	= pkt.get("hr",   	-1)
+    	spo2 	= pkt.get("spo2", 	-1)
+    	temp_c   = pkt.get("temp_c",  -999)
+    	finger   = pkt.get("finger",  False)
+    	sleeping = pkt.get("sleeping", False)
+    	sleep_s  = pkt.get("sleep_s",  0)
+ 
+    	db = sqlite3.connect(DB)
+        db.execute("""
+        	INSERT INTO readings
+          	(timestamp, esp_ts, hr, spo2, temp, sleeping, sleep_s, finger)
+        	VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (now, pkt.get("ts"), hr, spo2, temp_c,
+               int(sleeping), sleep_s, int(finger)))
+    	db.commit()
+    	db.close()
+ 
+    	hr_str   = f"{hr} bpm"   	if hr   > 0  	else "---"
+    	spo2_str = f"{spo2}%"    	if spo2 > 0  	else "---"
+    	temp_str = f"{temp_c:.2f}C"  if temp_c > -900 else "---"
+    	activity = "LOW ACTIVITY" if sleeping else "ACTIVE"
+    	hrs  = sleep_s // 3600
+    	mins = (sleep_s % 3600) // 60
+ 
+        print(f"[{now[:19]}]  HR:{hr_str:>10}  SpO2:{spo2_str:>6}"
+          	f"  Temp:{temp_str:>9}  Finger:{'YES' if finger else 'NO'}"
+          	f"  Activity:{activity}  ({hrs}h{mins:02d}m)")
+ 
+	except Exception as e:
+        print(f"[ERROR] {addr}: {e}")
+	finally:
+    	conn.close()
+ 
+ 
+def main():
+	init_db()
+	print("=" * 55)
+	print("  HEALTH MONITOR RECEIVER — FYDP Group 15")
+	print("=" * 55)
+	print(f"  Listening on port : {PORT}")
+	print(f"  Database      	: {DB}")
+	print("  Ctrl+C to stop\n")
+ 
+	with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    	srv.bind((HOST, PORT))
+    	srv.listen(10)
+    	while True:
+        	conn, addr = srv.accept()
+        	thread = threading.Thread(
+                target=handle_client, args=(conn, addr), daemon=True)
+        	thread.start()
+ 
+ 
+if __name__ == "__main__":
+	main()

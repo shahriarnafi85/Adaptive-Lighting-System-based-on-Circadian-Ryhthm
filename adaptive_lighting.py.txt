@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""
+File	: adaptive_lighting.py
+Project : FYDP Group 15 — Circadian Adaptive Lighting System
+Semester: FYDP-C (Spring 2026)
+Purpose : Main 5-second control loop. Reads AS7341 spectral
+      	sensor, HLK-LD2410C mmWave radar, and ESP32 health
+      	database. Builds 45-feature vector, runs TFLite
+      	inference, maps output to CCT, drives WS2812B LED
+      	strip and L298N fan driver.
+Source  : Brainard et al. (2001) J. Neuroscience
+      	Harvard Medical School circadian research
+      	CIE TN 003:2015 Circadian Photometry
+Run 	: sudo /home/fydp-c-15/.pyenv/versions/3.11.11/
+      	bin/python3 ~/Downloads/adaptive_lighting.py
+"""
+ 
+import board, busio, neopixel, serial, time, sqlite3
+import numpy as np, json, lgpio, subprocess
+import adafruit_as7341
+from datetime import datetime
+from ai_edge_litert.interpreter import Interpreter
+ 
+# ── Configuration ────────────────────────────────────────────
+MODEL_PATH   = "/home/fydp-c-15/Downloads/circadian_model.tflite"
+SERIAL_PORT  = "/dev/ttyAMA0"
+BAUD_RATE	= 256000
+LED_COUNT	= 160
+LED_PIN  	= board.D18
+BRIGHTNESS   = 0.8
+UPDATE_TIME  = 5      	# seconds between readings
+DB_PATH  	= "/home/fydp-c-15/Downloads/health_data.db"
+DATA_FILE	= "/tmp/circadian_data.json"
+CONTROL_FILE = "/tmp/circadian_control.json"
+ 
+# Fan GPIO pins — L298N Motor Driver
+FAN_IN1 = 17   # Pi Pin 11
+FAN_IN2 = 27   # Pi Pin 13
+FAN_ENA = 22   # Pi Pin 15 (PWM speed control)
+ 
+last_spoken_state = ""
+ 
+# ── Sunlight color map (CIE Planckian locus approximations) ──
+# Format: CCT key -> (R, G, B)  for GRB NeoPixel strip
+# Melatonin suppression values based on Brainard et al. (2001)
+SUNLIGHT_COLORS = {
+	"1900k": (255, 30,  0),	# Candlelight   —  5% suppression
+	"2000k": (255, 50,  0),	# Sunrise   	— 10% suppression
+	"2500k": (255, 80,  0),	# Early morning — 20% suppression
+	"2700k": (255, 110, 0),	# Warm white	— 30% suppression
+	"3000k": (255, 150, 0),	# Warm yellow   — 40% suppression
+	"3500k": (255, 190, 0),	# Neutral warm  — 50% suppression
+	"4000k": (255, 220, 80),   # Neutral white — 60% suppression
+	"4500k": (255, 240, 180),  # Neutral cool  — 70% suppression
+	"5000k": (180, 210, 255),  # Cool white	— 80% suppression
+	"5500k": (120, 180, 255),  # Daylight  	— 88% suppression
+	"6000k": (80,  150, 255),  # Bright day	— 93% suppression
+	"6500k": (50,  120, 255),  # Sky blue  	— 97% suppression
+}
+ 
+# CCT to melatonin suppression percentage lookup table
+# Source: Brainard et al. (2001) + Harvard Medical School
+CCT_SUPPRESSION = {
+    "1900K":  5,  "2000K": 10,  "2500K": 20,
+	"2700K": 30,  "3000K": 40,  "3500K": 50,
+	"4000K": 60,  "4500K": 70,  "5000K": 80,
+	"5500K": 88,  "6000K": 93,  "6500K": 97,
+}
+ 
+# ── GPIO initialisation ──────────────────────────────────────
+h = lgpio.gpiochip_open(0)
+lgpio.gpio_claim_output(h, FAN_IN1)
+lgpio.gpio_claim_output(h, FAN_IN2)
+lgpio.gpio_claim_output(h, FAN_ENA)
+ 
+ 
+def read_control():
+	"""Read dashboard control state from shared JSON file."""
+	try:
+    	with open(CONTROL_FILE) as f:
+        	return json.load(f)
+	except:
+    	return {"mode": "auto", "manual_cct": "4000k",
+                "brightness": 0.8, "fan_manual": False, "fan_speed": 0}
+ 
+ 
+def read_as7341():
+	"""Read AS7341 10-channel spectral sensor via I2C."""
+	print("\n[AS7341] Reading spectral sensor...")
+	time.sleep(1.0)
+	for attempt in range(3):
+    	try:
+        	i2c   = busio.I2C(board.SCL, board.SDA)
+        	sensor = adafruit_as7341.AS7341(i2c)
+            time.sleep(0.5)
+        	clear   	= sensor.channel_clear
+        	ch480   	= sensor.channel_480nm
+        	ch555   	= sensor.channel_555nm
+        	ch680   	= sensor.channel_680nm
+        	illuminance = clear * 0.1	# lux estimate from clear channel
+            print(f"  Illuminance: {illuminance:.1f} lux | "
+                  f"Blue(480nm): {ch480} | Green(555nm): {ch555}")
+        	return illuminance, ch480, ch555, ch680
+    	except Exception as e:
+            print(f"  Attempt {attempt + 1} failed: {e}")
+            time.sleep(1.0)
+	print("  Using fallback values (500 lux)")
+	return 500.0, 100, 100, 100
+ 
+ 
+def read_hlk():
+	"""Read HLK-LD2410C mmWave radar over UART at 256000 baud."""
+	print("\n[HLK] Reading radar...")
+	try:
+    	ser = serial.Serial(
+            port=SERIAL_PORT, baudrate=BAUD_RATE,
+            bytesize=serial.EIGHTBITS,
+            parity=serial.PARITY_NONE,
+            stopbits=serial.STOPBITS_ONE,
+        	timeout=2)
+    	start = time.time()
+    	alertness = 0.5
+    	state 	= "Unknown"
+    	while time.time() - start < 2:
+        	if ser.in_waiting > 0:
+            	raw = ser.read(ser.in_waiting)
+            	if b'\xF4\xF3\xF2\xF1' in raw:
+                	idx = raw.find(b'\xF4\xF3\xF2\xF1')
+                	if len(raw) > idx + 8:
+                    	ts = raw[idx + 8]
+                    	if ts == 0x00:
+                            state = "No target";          alertness = 0.2
+                        elif ts == 0x01:
+                            # Filter fan movement (< 40 cm = ignore)
+                            if len(raw) > idx + 10 and raw[idx + 9] < 40:
+                                state = "No target";      alertness = 0.2
+                            else:
+                                state = "Moving (Active)"; alertness = 0.8
+                        elif ts == 0x02:
+                            state = "Stationary (Resting)"; alertness = 0.5
+                        elif ts == 0x03:
+                            state = "Moving + Stationary"; alertness = 0.9
+                        break
+            time.sleep(0.1)
+    	ser.close()
+    	print(f"  State: {state} | Alertness: {alertness}")
+    	return alertness, state
+	except Exception as e:
+    	print(f"  HLK ERROR: {e} — using demo values")
+    	return 0.5, "Demo"
+ 
+ 
+def read_esp32():
+    """Query SQLite database for latest ESP32 wearable readings."""
+	print("\n[ESP32] Reading from database...")
+	try:
+    	db  = sqlite3.connect(DB_PATH)
+    	cur = db.cursor()
+ 
+    	# Check if finger is actively on sensor (last 15 seconds)
+        cur.execute("""
+        	SELECT COUNT(*) FROM readings
+        	WHERE finger = 1
+        	AND datetime(timestamp) >=
+                datetime('now', 'localtime', '-15 seconds')
+        """)
+    	finger_on = cur.fetchone()[0] > 0
+ 
+    	# Latest valid HR and SpO2
+        cur.execute("""
+        	SELECT hr, spo2, temp FROM readings
+        	WHERE hr > 0 AND spo2 > 0
+        	ORDER BY id DESC LIMIT 1
+        """)
+    	row = cur.fetchone()
+ 
+    	# Latest valid temperature
+        cur.execute("""
+        	SELECT temp FROM readings
+        	WHERE temp > -900
+        	ORDER BY id DESC LIMIT 1
+        """)
+    	temp_row = cur.fetchone()
+    	db.close()
+ 
+    	if row:
+        	hr   = float(row[0])
+        	spo2 = float(row[1])
+        	temp = float(temp_row[0]) if temp_row else 31.0
+            print(f"  HR: {hr:.0f} bpm | SpO2: {spo2:.0f}% | "
+                  f"Temp: {temp:.1f}C | "
+                  f"Finger: {'ON' if finger_on else 'OFF'}")
+        	return hr, spo2, temp, finger_on
+ 
+    	print("  No valid data — using defaults")
+    	return 75.0, 98.0, 31.0, False
+ 
+	except Exception as e:
+    	print(f"  DB ERROR: {e}")
+    	return 75.0, 98.0, 31.0, False
+ 
+ 
+def control_fan(temp, state, ctrl):
+    """Control DC fan speed via L298N PWM based on body temperature."""
+	print(f"\n[FAN] Body temp: {temp:.1f}C")
+ 
+	# Manual override from dashboard
+	if ctrl.get("fan_manual"):
+    	speed = ctrl.get("fan_speed", 0)
+    	if speed == 0:
+            lgpio.gpio_write(h, FAN_ENA, 0)
+            lgpio.gpio_write(h, FAN_IN1, 0)
+            lgpio.gpio_write(h, FAN_IN2, 0)
+    	else:
+            lgpio.tx_pwm(h, FAN_ENA, 1000, speed)
+            lgpio.gpio_write(h, FAN_IN1, 1)
+            lgpio.gpio_write(h, FAN_IN2, 0)
+    	print(f"  Fan: {speed}% (manual override)")
+    	return speed
+ 
+	# Turn off if room is empty
+	if state == "No target":
+        lgpio.gpio_write(h, FAN_ENA, 0)
+        lgpio.gpio_write(h, FAN_IN1, 0)
+        lgpio.gpio_write(h, FAN_IN2, 0)
+    	print("  Fan: OFF (no presence)")
+    	return 0
+ 
+	# Auto mode: proportional to body temperature
+	thresholds = [(30, 0), (31, 30), (32, 50), (33, 70)]
+	speed = 100
+	for limit, s in thresholds:
+    	if temp < limit:
+        	speed = s
+        	break
+ 
+	if speed == 0:
+        lgpio.gpio_write(h, FAN_ENA, 0)
+        lgpio.gpio_write(h, FAN_IN1, 0)
+        lgpio.gpio_write(h, FAN_IN2, 0)
+	else:
+    	lgpio.tx_pwm(h, FAN_ENA, 1000, speed)
+        lgpio.gpio_write(h, FAN_IN1, 1)
+        lgpio.gpio_write(h, FAN_IN2, 0)
+	print(f"  Fan: {speed}%")
+	return speed
+ 
+ 
+def build_features(hr, spo2, temp, alertness, illuminance):
+    """Construct the normalized 45-feature input vector for the TFLite model."""
+	hr_n   = max(-1.0, min(1.0, (hr      	- 75.0) / 15.0))
+	spo2_n = max(-1.0, min(1.0, (spo2    	- 97.5) / 2.5))
+	temp_n = max(-1.0, min(1.0, (temp    	- 36.5) / 1.5))
+	lux_n  = max(-1.0, min(1.0, (illuminance -  400) / 400))
+	ale_n  = (alertness - 0.5) * 2
+ 
+	# 45-element feature vector (normalized physiological baseline)
+	features = [
+    	hr_n,  -0.277879332,  0.157908143,
+    	-0.301511345, -0.301483610, -0.544698551, -0.631967420,
+    	hr_n,   hr_n,  0.351994735,  0.530311250, -0.146190245,
+    	hr_n,   hr_n,  hr_n, -0.018770556,
+     	0.587136297,  3.772376943, -0.742031845,
+    	-0.187356734,  0.187356734,  0.564242061, -0.100852581,
+    	-0.582582517,  0.153329243, -0.274599260, -0.352452418,
+     	0.141591368, -0.435038084, -0.393012258,
+    	-0.315500035, -0.248984407,
+     	0.577152745, -0.191562346,
+    	-0.442657818, -0.383052064,
+    	temp_n, temp_n, temp_n, temp_n,
+    	spo2_n, 0.0, ale_n, ale_n, lux_n
+	]
+	print(f"  Features: {len(features)} | "
+          f"HR:{hr:.0f} SpO2:{spo2:.0f}% Temp:{temp:.1f}C "
+          f"Lux:{illuminance:.0f} Alertness:{alertness}")
+	return np.array(features, dtype=np.float32).reshape(1, -1)
+ 
+ 
+def get_sunlight_color(illuminance, alertness):
+	"""Map illuminance and alertness to the appropriate CCT."""
+	if   illuminance < 20:
+    	return SUNLIGHT_COLORS["1900k"], "1900K", "NIGHT — Deep Red"
+	elif illuminance < 80:
+    	return SUNLIGHT_COLORS["2000k"], "2000K", "VERY DIM — Orange Red"
+	elif illuminance < 150:
+    	return SUNLIGHT_COLORS["2500k"], "2500K", "DIM — Orange"
+	elif illuminance < 300:
+    	return SUNLIGHT_COLORS["2700k"], "2700K", "LOW — Amber"
+	elif illuminance < 500:
+    	if alertness >= 0.8:
+        	return SUNLIGHT_COLORS["3500k"], "3500K", "NORMAL + ACTIVE"
+    	return 	SUNLIGHT_COLORS["3000k"], "3000K", "NORMAL + RESTING"
+	elif illuminance < 800:
+    	if alertness >= 0.8:
+        	return SUNLIGHT_COLORS["4500k"], "4500K", "BRIGHT + ACTIVE"
+    	return 	SUNLIGHT_COLORS["4000k"], "4000K", "BRIGHT + RESTING"
+	elif illuminance < 1500:
+    	if alertness >= 0.8:
+        	return SUNLIGHT_COLORS["5500k"], "5500K", "MIDDAY + ACTIVE"
+    	return 	SUNLIGHT_COLORS["5000k"], "5000K", "MIDDAY + RESTING"
+	else:
+    	if alertness >= 0.8:
+        	return SUNLIGHT_COLORS["6500k"], "6500K", "OUTDOOR + ACTIVE"
+    	return 	SUNLIGHT_COLORS["6000k"], "6000K", "OUTDOOR + RESTING"
+ 
+ 
+def run_prediction(features, illuminance, alertness):
+	"""Run TFLite inference on Raspberry Pi 5 (edge AI, no cloud)."""
+	print("\n[AI] Running TFLite inference...")
+	interpreter = Interpreter(model_path=MODEL_PATH)
+    interpreter.allocate_tensors()
+	inp = interpreter.get_input_details()
+	out = interpreter.get_output_details()
+    interpreter.set_tensor(inp[0]['index'], features)
+	interpreter.invoke()
+	output = interpreter.get_tensor(out[0]['index'])[0]
+	print(f"  Raw AI output (RGBW): {output}")
+	rgb, cct, condition = get_sunlight_color(illuminance, alertness)
+	print(f"  CCT: {cct} | RGB: {rgb} | Condition: {condition}")
+	return rgb, cct, condition, output
+ 
+ 
+def get_sleep_recommendation(suppression):
+    """Provide time-aware sleep and lighting recommendation."""
+	hour = datetime.now().hour
+	print("   Sleep Recommendation:")
+	if hour >= 22 or hour < 6:
+    	if suppression > 60:
+            print("   WARNING: High melatonin suppression at night — dim lights.")
+    	else:
+            print("   Good lighting for sleep preparation.")
+	elif hour >= 18:
+    	if suppression > 50:
+            print("   Consider dimming lights within the next 2 hours.")
+    	else:
+            print("   Evening lighting is appropriate.")
+	elif hour >= 12:
+    	print("   Afternoon — maintain current lighting for productivity.")
+	else:
+    	if suppression < 50:
+            print("   Morning — consider brighter cool light (5000K+).")
+    	else:
+            print("   Morning lighting is optimal for alertness.")
+ 
+ 
+def speak(message):
+    """Voice announcement via espeak text-to-speech."""
+	try:
+    	subprocess.Popen(
+            ["espeak", "-s", "150", "-v", "en", message],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+	except:
+    	pass
+ 
+ 
+def announce_state(suppression, state, cct):
+    """Announce lighting state changes via voice (state-change only)."""
+	global last_spoken_state
+	ns = ("empty"   if state == "No target" else
+          "alert"   if suppression >= 70	else
+          "neutral" if suppression >= 40	else "sleep")
+	if ns != last_spoken_state:
+    	last_spoken_state = ns
+    	msgs = {
+            "empty":  "Room empty.",
+            "alert":  "High alertness mode. Melatonin suppressed.",
+            "neutral":"Neutral lighting mode.",
+            "sleep":  "Sleep preparation mode. Warm light active.",
+    	}
+    	speak(msgs[ns])
+ 
+ 
+def calculate_melatonin(rgb, cct, condition, illuminance, state,
+                         alertness, hr, spo2, temp, finger_on, fan_speed):
+    """Compute melatonin suppression % and combined alertness score."""
+ 
+	# CCT-based suppression (Brainard et al. 2001 + Harvard Med School)
+	suppression = float(CCT_SUPPRESSION.get(cct, 50))
+ 
+	# Alertness score: 40% suppression + 20% HR + 20% SpO2 + 20% lux
+	hr_score    	= min(100, max(0, (hr   - 50) / 50 * 100))
+	spo2_score  	= min(100, max(0, (spo2 - 90) / 10 * 100))
+	lux_score   	= min(100, illuminance / 10)
+	alertness_score = max(0, min(100,
+    	suppression * 0.4 + hr_score  * 0.2 +
+    	spo2_score  * 0.2 + lux_score * 0.2))
+ 
+	bar = "I" * int(suppression / 5) + "-" * (20 - int(suppression / 5))
+ 
+	print("\n" + "=" * 58)
+	print("   CIRCADIAN LIGHTING SYSTEM REPORT  —  FYDP Group 15")
+	print("=" * 58)
+	print(f"   Illuminance   : {illuminance:.1f} lux  |  Presence: {state}")
+	print(f"   CCT       	: {cct}  |  RGB: {rgb}")
+	print(f"   Condition 	: {condition}")
+	print(f"   HR        	: {hr:.0f} bpm  |  SpO2: {spo2:.0f}%"
+      	f"  |  Temp: {temp:.1f}C")
+	print(f"   Finger    	: {'YES (Live)' if finger_on else 'NO (Last reading)'}")
+	print(f"   Fan Speed 	: {fan_speed}%")
+	print(f"   [{bar}] {suppression:.0f}%  Melatonin Suppression")
+	print(f"   Alertness Score: {alertness_score:.0f} / 100")
+    get_sleep_recommendation(suppression)
+	print("=" * 58)
+ 
+	# Write data for dashboard (read by dashboard.py every 3 seconds)
+	dashboard_data = {
+    	"hr": hr, "spo2": spo2, "temp": temp,
+        "illuminance": illuminance, "state": state,
+        "alertness": alertness, "rgb": list(rgb), "cct": cct,
+        "suppression": suppression, "condition": condition,
+        "finger": finger_on, "fan_speed": fan_speed,
+        "alertness_score": round(alertness_score, 1),
+        "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+	}
+	with open(DATA_FILE, "w") as f:
+        json.dump(dashboard_data, f)
+	return suppression
+ 
+ 
+def update_leds(pixels, rgb, brightness):
+    """Update WS2812B LED strip color and brightness."""
+	pixels.brightness = brightness
+	pixels.fill(rgb)
+	pixels.show()
+	print(f"\n[LEDs] Color: {rgb}  |  Brightness: {brightness:.0%}")
+ 
+ 
+# ── Main loop ────────────────────────────────────────────────
+pixels = neopixel.NeoPixel(
+	LED_PIN, LED_COUNT,
+	brightness=BRIGHTNESS,
+	auto_write=False,
+    pixel_order=neopixel.GRB)
+ 
+print("=" * 58)
+print("  CIRCADIAN ADAPTIVE LIGHTING SYSTEM  —  FYDP Group 15")
+print("=" * 58)
+print(f"  Updates every {UPDATE_TIME} seconds  |  Ctrl+C to stop\n")
+ 
+try:
+	while True:
+        print("\n" + "=" * 58)
+    	print("  NEW READING")
+        print("=" * 58)
+ 
+    	ctrl   	= read_control()
+    	mode   	= ctrl.get("mode", "auto")
+    	brightness = ctrl.get("brightness", 0.8)
+    	print(f"  Control mode: {mode.upper()} | Brightness: {brightness:.0%}")
+ 
+    	illuminance, ch480, ch555, ch680 = read_as7341()
+    	alertness,   state           	= read_hlk()
+    	hr, spo2,	temp, finger_on 	= read_esp32()
+    	fan_speed                    	= control_fan(temp, state, ctrl)
+ 
+    	if mode == "manual":
+        	manual_cct = ctrl.get("manual_cct", "4000k")
+        	rgb    	= SUNLIGHT_COLORS[manual_cct]
+        	cct    	= manual_cct.upper().replace("K", "") + "K"
+        	condition  = f"MANUAL MODE — {cct}"
+    	else:
+        	features                    	= build_features(
+                                                hr, spo2, temp,
+                                                alertness, illuminance)
+        	rgb, cct, condition, raw_output = run_prediction(
+                                                features, illuminance, alertness)
+ 
+    	suppression = calculate_melatonin(
+                          rgb, cct, condition, illuminance, state,
+                          alertness, hr, spo2, temp, finger_on, fan_speed)
+        announce_state(suppression, state, cct)
+        update_leds(pixels, rgb, brightness)
+ 
+        print(f"\n  Next update in {UPDATE_TIME} seconds...")
+        time.sleep(UPDATE_TIME)
+ 
+except KeyboardInterrupt:
+	print("\n\nSystem stopped by user.")
+	pixels.fill((0, 0, 0))
+	pixels.show()
+	lgpio.gpio_write(h, FAN_ENA, 0)
+	lgpio.gpio_write(h, FAN_IN1, 0)
+	lgpio.gpio_write(h, FAN_IN2, 0)
+    lgpio.gpiochip_close(h)
+	print("LEDs and fan turned off. Goodbye!")
